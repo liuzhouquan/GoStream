@@ -4,6 +4,41 @@
 
 ---
 
+## Deployment and configuration
+
+The default local profile listens only on `127.0.0.1:8080` and stores data in `./data/gostream.db` using SQLite with WAL, a five-second busy timeout, and foreign-key enforcement. It needs no external services. Run:
+
+```sh
+go run ./cmd/gostream
+```
+
+Open <http://localhost:8080>. Configure `ADDR`, `DB_DRIVER`, `DB_DSN`, `JWT_SECRET`, `MEDIA_DIR`, and optionally `REDIS_ADDR` with environment variables. For MySQL, `DB_MAX_OPEN_CONNS` and `DB_MAX_IDLE_CONNS` configure the API's `database/sql` pool (defaults: 50 open, 25 idle; idle cannot exceed open). `/metrics` reports pool waits and connections closed because the idle cap was exceeded. The built-in development signing key works only for a direct loopback listener. Set a unique `JWT_SECRET` when using a public listener or a reverse proxy, including a proxy that forwards to loopback. Pending chunks live beside the media directory at `<MEDIA_DIR>.chunks`. Set `FFMPEG_BIN` to an installed FFmpeg executable to enable asynchronous MP4 transcoding and JPEG cover generation; `FFPROBE_BIN` optionally selects the ffprobe executable. With processing enabled, source videos are limited to 10 minutes and 3840×2160 pixels total, with neither side above 4096 pixels. Without FFmpeg, uploaded videos publish without transcoding or probed metadata. Compose installs FFmpeg and enables the worker.
+
+Before starting Compose on a new checkout, generate one persistent secret in the ignored `.env` file:
+
+```sh
+[ -f .env ] || printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)" > .env
+docker compose up --build
+```
+
+Keep that value across restarts and API replicas; changing it invalidates existing access tokens. If `.env` already exists, add a unique `JWT_SECRET` there instead of replacing the file. Use `docker compose --profile observability up --build` for Prometheus on port 9090 and Grafana on port 3000. Set `GRAFANA_ADMIN_PASSWORD` for the latter.
+
+Compose also starts RabbitMQ 4.3.7; its management UI is at <http://localhost:15672> (local user `gostream`, password from `RABBITMQ_PASSWORD`, default `gostream-local-rabbitmq-secret`). Use a URL-safe generated password, such as hexadecimal, when overriding it. Outside Compose, set `RABBITMQ_URL` and optionally `RABBITMQ_QUEUE` to enable the same transport; no URL keeps the SQLite development path independent of a broker. Broker downtime leaves notifications in SQL and pending source events in outbox until retry or dead-letter state. `/ready` continues to check SQL only. See [RabbitMQ operations](RABBITMQ.md) before replaying dead events.
+
+The API gives each HTTP request at most 10 minutes to send its headers and body. A slow direct upload can time out; use resumable 4 MiB chunks and retry the affected chunk. WebSocket connections use their own heartbeat deadline after upgrade.
+
+To run the MySQL/Redis/API stack with MinIO, use a fresh Compose project so existing local-media URLs do not point at objects that have not been imported:
+
+```sh
+docker compose -p gostream-object -f docker-compose.yml -f docker-compose.object.yml up -d --build
+```
+
+The web client stays at <http://localhost:8080>; the MinIO console is at <http://localhost:9001>. The overlay builds a pinned MinIO community server from source, so its first build takes longer. Set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` before using the stack outside a disposable local environment. `MEDIA_STORE=minio` makes API replicas share one private bucket for uploaded chunks, original videos, transcoded MP4 files, and JPEG covers. `GET /media/:name` streams objects through the API and supports HTTP Range requests. The default `MEDIA_STORE=local` remains available for single-instance development. For an existing local database, stop writers and run the verified `gostream-media import-local` command before switching storage; [media operations](MEDIA_OPERATIONS.md) gives the exact cutover and SQL/object backup sequence. `/ready` checks the database, so it can stay healthy while MinIO is unavailable; object requests then fail and can be retried. See [media design](TECHNICAL_DESIGN.md) and [object tests](TEST_STANDARD.md).
+
+The normal and object overlays both bind API port 8080; stop the normal stack before starting the object stack, or use the isolated two-replica ports in [the test procedure](TEST_STANDARD.md).
+
+Existing installations upgrading to schema v005 must stop all API replicas and back up SQL before starting the new binary. Older replicas cannot read compressed receipts; do not mix old and new versions. Downgrade requires expanding ranges or restoring a pre-upgrade backup. See [receipt lifecycle and migration](DEVICE_ACK_RANGES.md).
+
 ## SQLite 本地配置与失败取证
 
 SQLite 开发模式由单个 API 进程使用单连接池，避免后台 worker 与业务读后写事务竞争造成 `database is locked`。WAL 与五秒 busy timeout 仍保留；多实例使用 MySQL。不要通过共享 SQLite 文件部署两个 API。
